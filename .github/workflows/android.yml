@@ -1,5 +1,5 @@
 
-name: Emo Live Android APK Build
+name: Emo Live v3.0.0 - Final Android Build
 
 on:
   push:
@@ -9,23 +9,24 @@ on:
     paths:
       - "*.zip"
       - ".github/workflows/**"
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: emo-live-build
+  group: emo-final-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Emo Android APK
+    name: Build Emo Final APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
-      # 1. Checkout
+      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
@@ -35,39 +36,45 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      # 3. Extract ZIP and detect project
-      - name: Extract Android Project
+      # 3. Detect ZIP and extract
+      - name: Extract Emo Project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
-          EXTRACT="$RUNNER_TEMP/emo-project"
+          EXTRACT="$RUNNER_TEMP/emo-source"
 
           mkdir -p "$EXTRACT"
 
           mapfile -t ZIPS < <(
-            find "$ROOT" -maxdepth 1 -type f -iname "*.zip"
+            find "$ROOT" \
+              -maxdepth 1 \
+              -type f \
+              -iname "*.zip"
           )
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
-            echo "::error::Exactly one root ZIP file is required."
+            echo "::error::Exactly one ZIP file must exist in repository root."
             exit 1
           fi
 
-          echo "ZIP: ${ZIPS[0]}"
+          echo "Selected ZIP: ${ZIPS[0]}"
 
           unzip -q "${ZIPS[0]}" -d "$EXTRACT"
 
-          PROJECT=""
+          PROJECT_DIR=""
 
-          while IFS= read -r FILE; do
-            DIR="$(dirname "$(dirname "$FILE")")"
+          while IFS= read -r APP_FILE; do
+            CANDIDATE="$(dirname "$(dirname "$APP_FILE")")"
 
-            if [ -f "$DIR/settings.gradle.kts" ] ||
-               [ -f "$DIR/settings.gradle" ]; then
-              PROJECT="$DIR"
+            if {
+              [ -f "$CANDIDATE/settings.gradle.kts" ] ||
+              [ -f "$CANDIDATE/settings.gradle" ]
+            }; then
+              PROJECT_DIR="$CANDIDATE"
               break
             fi
           done < <(
@@ -76,28 +83,21 @@ jobs:
               -o -path "*/app/build.gradle" \)
           )
 
-          if [ -z "$PROJECT" ]; then
-            echo "::error::Android project not found."
-            find "$EXTRACT" -maxdepth 5 -type f | head -150
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Android Gradle project not found."
+            find "$EXTRACT" -maxdepth 5 -type f | head -200
             exit 1
           fi
 
-          echo "Project detected: $PROJECT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          rsync -a --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
-            "$PROJECT/" "$ROOT/"
+          echo "Detected project:"
+          echo "$PROJECT_DIR"
 
-          test -f "$ROOT/settings.gradle.kts" ||
-          test -f "$ROOT/settings.gradle"
+          echo "Project files:"
+          ls -la "$PROJECT_DIR"
 
-          test -f "$ROOT/app/build.gradle.kts" ||
-          test -f "$ROOT/app/build.gradle"
-
-          echo "Project extraction successful."
-
-      # 4. Android SDK without deprecated tools package
+      # 4. Setup Android SDK
       - name: Setup Android SDK
         shell: bash
         run: |
@@ -105,15 +105,20 @@ jobs:
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK directory not found."
+            exit 1
+          fi
+
           SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(find "$SDK/cmdline-tools" \
-              -name sdkmanager -type f -print -quit)
+              -type f -name sdkmanager -print -quit)
           fi
 
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found."
+            echo "::error::Android sdkmanager not found."
             exit 1
           fi
 
@@ -128,67 +133,106 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          echo "Android SDK installation successful."
+          echo "Android SDK setup completed."
 
-      # 5. Gradle 8.9
-      - name: Setup Gradle
+      # 5. Install compatible Gradle
+      - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      # 6. Verify environment
-      - name: Verify Build Configuration
+      # 6. Verify project configuration
+      - name: Verify Project Configuration
         shell: bash
         run: |
           set -euo pipefail
 
+          echo "Java version:"
           java -version
+
+          echo "Gradle version:"
           gradle --version
 
-          echo "Project root:"
-          ls -la
+          echo "Root Gradle configuration:"
+          cat "$PROJECT_DIR/build.gradle.kts"
 
-          echo "App directory:"
-          ls -la app/
+          echo "App Gradle configuration:"
+          cat "$PROJECT_DIR/app/build.gradle.kts"
 
-      # 7. Build APK
-      - name: Compile Emo APK
+          test -f "$PROJECT_DIR/settings.gradle.kts" ||
+          test -f "$PROJECT_DIR/settings.gradle"
+
+          test -d "$PROJECT_DIR/app/src/main"
+
+      # 7. Build Android application
+      - name: Compile Emo Android APK
         shell: bash
         run: |
           set -euo pipefail
 
           gradle \
+            -p "$PROJECT_DIR" \
             --no-daemon \
             --stacktrace \
             --max-workers=2 \
             clean :app:assembleDebug
 
-      # 8. Verify APK
-      - name: Verify APK
+      # 8. Collect APK
+      - name: Collect and Verify APK
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/emo-apk"
+          OUTPUT="$RUNNER_TEMP/emo-apk"
 
-          find app/build/outputs/apk \
-            -type f -name "*.apk" \
-            -exec cp {} "$RUNNER_TEMP/emo-apk/" \;
+          mkdir -p "$OUTPUT"
 
-          if ! find "$RUNNER_TEMP/emo-apk" \
-            -maxdepth 1 -name "*.apk" \
-            -print -quit | grep -q .; then
-            echo "::error::APK not generated."
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::Debug APK output directory not found."
             exit 1
           fi
 
-          ls -lh "$RUNNER_TEMP/emo-apk"
+          find "$APK_DIR" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.apk" \
+            -exec cp {} "$OUTPUT/" \;
+
+          if ! find "$OUTPUT" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.apk" \
+            -print -quit | grep -q .; then
+
+            echo "::error::APK generation failed."
+            exit 1
+          fi
+
+          echo "Generated APK:"
+          ls -lh "$OUTPUT"
+
+          echo "APK_OUTPUT=$OUTPUT" >> "$GITHUB_ENV"
 
       # 9. Upload APK
-      - name: Upload APK Artifact
+      - name: Upload Emo APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Emo-Live-Android-APK
+          name: Emo-Live-v3.0.0-Final-APK
           path: ${{ runner.temp }}/emo-apk/*.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      # 10. Build summary
+      - name: Build Summary
+        if: success()
+        shell: bash
+        run: |
+          echo "## Emo Live v3.0.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "APK compilation completed successfully." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Java: 17" >> "$GITHUB_STEP_SUMMARY"
+          echo "Gradle: 8.9" >> "$GITHUB_STEP_SUMMARY"
+          echo "Android SDK: 35" >> "$GITHUB_STEP_SUMMARY"
