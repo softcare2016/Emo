@@ -1,15 +1,14 @@
 
-name: Emo Android Auto Build
+name: Build Emo Android APK
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
     paths:
       - "*.zip"
-      - "**/*.zip"
-      - ".github/workflows/android.yml"
+      - ".github/workflows/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,115 +19,148 @@ concurrency:
 
 jobs:
   build:
-    name: Build Emo Android APK
+    name: Extract and Build Emo APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK
-        run: |
-          sdkmanager --licenses
-          sdkmanager "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Find and Extract Project ZIP
+      - name: Find and Extract ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
-            -maxdepth 1 -type f -iname "*.zip" | head -n 1)
+          mkdir -p extracted output
 
-          if [ -z "${ZIP_FILE:-}" ]; then
-            echo "::error::No ZIP found in repository root"
+          mapfile -t ZIPS < <(
+            find "$GITHUB_WORKSPACE" \
+              -maxdepth 1 -type f -iname "*.zip"
+          )
+
+          if [ "${#ZIPS[@]}" -ne 1 ]; then
+            echo "::error::Repository root must contain exactly one ZIP file."
             exit 1
           fi
 
-          echo "Using ZIP: $ZIP_FILE"
+          echo "Found: ${ZIPS[0]}"
 
-          mkdir -p "$RUNNER_TEMP/emo-project"
+          unzip -q "${ZIPS[0]}" -d extracted
 
-          unzip -q "$ZIP_FILE" \
-            -d "$RUNNER_TEMP/emo-project"
+          GRADLEW=$(find extracted -type f \
+            -name gradlew -print -quit)
 
-          PROJECT_DIR=$(find "$RUNNER_TEMP/emo-project" \
-            -type f -name settings.gradle.kts \
-            -printf '%h\n' | head -n 1)
-
-          if [ -z "${PROJECT_DIR:-}" ]; then
-            PROJECT_DIR=$(find "$RUNNER_TEMP/emo-project" \
-              -type f -name settings.gradle \
-              -printf '%h\n' | head -n 1)
-          fi
-
-          if [ -z "${PROJECT_DIR:-}" ]; then
-            echo "::error::Gradle project not found inside ZIP"
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::Gradle wrapper not found in ZIP."
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          PROJECT_DIR=$(dirname "$GRADLEW")
 
-      - name: Validate Android Project
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$PROJECT_DIR" \
+            >> "$GITHUB_ENV"
+
+          echo "Project directory: $PROJECT_DIR"
+
+          chmod +x "$GRADLEW"
+
+      - name: Setup Android SDK
+        shell: bash
         run: |
           set -euo pipefail
-          cd "$PROJECT_DIR"
 
-          if [ ! -f gradlew ]; then
-            echo "::error::gradlew is missing"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+              -name sdkmanager -type f -print -quit)
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android SDK manager not found."
             exit 1
           fi
 
-          chmod +x gradlew
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          if [ ! -d app/src/main ]; then
-            echo "::error::Android app source is missing"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+
+          "$SDKMANAGER" "platform-tools"
+
+      - name: Detect Android Compile SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_VERSION=$(python3 - "$PROJECT_DIR" <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(sys.argv[1])
+          files = list(root.glob("*.gradle")) + \
+                  list(root.glob("*.gradle.kts"))
+
+          for f in files:
+              text = f.read_text(errors="ignore")
+              match = re.search(
+                  r'compileSdk(?:Version)?\s*(?:=\s*)?["\']?(\d+)',
+                  text
+              )
+              if match:
+                  print(match.group(1))
+                  break
+          PY
+          )
+
+          if [ -z "$SDK_VERSION" ]; then
+            echo "::error::Could not detect compileSdk."
             exit 1
           fi
+
+          echo "Android Compile SDK: $SDK_VERSION"
+
+          "$SDKMANAGER" "platforms;android-$SDK_VERSION"
 
       - name: Build Debug APK
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd "$PROJECT_DIR"
-          ./gradlew --no-daemon \
+
+          ./gradlew \
+            --no-daemon \
             --stacktrace \
-            clean \
-            :app:assembleDebug
+            assembleDebug
 
-      - name: Build Release APK
-        continue-on-error: true
+      - name: Collect APK
+        shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          ./gradlew --no-daemon \
-            :app:assembleRelease
-
-      - name: Collect APK Files
-        if: always()
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/output"
+          set -euo pipefail
 
           find "$PROJECT_DIR" \
-            -type f -name "*.apk" \
-            -exec cp {} "$GITHUB_WORKSPACE/output/" \;
+            -type f \
+            -path "*/build/outputs/apk/*/*.apk" \
+            -exec cp {} output/ \;
 
-          ls -lah "$GITHUB_WORKSPACE/output"
+          if ! find output -maxdepth 1 -name "*.apk" \
+            -print -quit | grep -q .; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          ls -lh output/
 
       - name: Upload APK Artifact
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Emo-Android-APK
           path: output/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
