@@ -1,5 +1,5 @@
 
-name: Emo Live v3.0.0 - Final Android Build
+name: Emo Live v3.0.0 - Final APK Build
 
 on:
   push:
@@ -7,9 +7,8 @@ on:
       - main
       - master
     paths:
-      - "*.zip"
+      - "**.zip"
       - ".github/workflows/**"
-
   workflow_dispatch:
 
 permissions:
@@ -26,20 +25,19 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      # 1. Checkout repository
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Java 17
+      # 2. Java 17 - No Gradle cache before extraction
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      # 3. Detect ZIP and extract
-      - name: Extract Emo Project ZIP
+      # 3. Find and extract ZIP
+      - name: Extract Emo Project
         shell: bash
         run: |
           set -euo pipefail
@@ -50,31 +48,27 @@ jobs:
           mkdir -p "$EXTRACT"
 
           mapfile -t ZIPS < <(
-            find "$ROOT" \
-              -maxdepth 1 \
-              -type f \
-              -iname "*.zip"
+            find "$ROOT" -maxdepth 1 \
+              -type f -iname "*.zip"
           )
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
-            echo "::error::Exactly one ZIP file must exist in repository root."
+            echo "::error::Exactly one ZIP is required in repository root."
             exit 1
           fi
 
-          echo "Selected ZIP: ${ZIPS[0]}"
+          echo "ZIP: ${ZIPS[0]}"
 
           unzip -q "${ZIPS[0]}" -d "$EXTRACT"
 
-          PROJECT_DIR=""
+          PROJECT=""
 
-          while IFS= read -r APP_FILE; do
-            CANDIDATE="$(dirname "$(dirname "$APP_FILE")")"
+          while IFS= read -r FILE; do
+            DIR="$(dirname "$(dirname "$FILE")")"
 
-            if {
-              [ -f "$CANDIDATE/settings.gradle.kts" ] ||
-              [ -f "$CANDIDATE/settings.gradle" ]
-            }; then
-              PROJECT_DIR="$CANDIDATE"
+            if [ -f "$DIR/settings.gradle.kts" ] ||
+               [ -f "$DIR/settings.gradle" ]; then
+              PROJECT="$DIR"
               break
             fi
           done < <(
@@ -83,21 +77,26 @@ jobs:
               -o -path "*/app/build.gradle" \)
           )
 
-          if [ -z "$PROJECT_DIR" ]; then
+          if [ -z "$PROJECT" ]; then
             echo "::error::Android Gradle project not found."
+
             find "$EXTRACT" -maxdepth 5 -type f | head -200
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
 
-          echo "Detected project:"
-          echo "$PROJECT_DIR"
+          echo "Detected Android project:"
+          echo "$PROJECT"
 
-          echo "Project files:"
-          ls -la "$PROJECT_DIR"
+          echo "Gradle files:"
+          find "$PROJECT" -maxdepth 3 \
+            \( -name "*.gradle" \
+            -o -name "*.gradle.kts" \
+            -o -name "gradle-wrapper.properties" \) \
+            -print
 
-      # 4. Setup Android SDK
+      # 4. Install Android SDK
       - name: Setup Android SDK
         shell: bash
         run: |
@@ -106,7 +105,7 @@ jobs:
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
           if [ ! -d "$SDK" ]; then
-            echo "::error::Android SDK directory not found."
+            echo "::error::Android SDK not found."
             exit 1
           fi
 
@@ -118,7 +117,7 @@ jobs:
           fi
 
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager not found."
+            echo "::error::sdkmanager not found."
             exit 1
           fi
 
@@ -133,38 +132,37 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          echo "Android SDK setup completed."
-
-      # 5. Install compatible Gradle
+      # 5. Gradle setup AFTER ZIP extraction
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      # 6. Verify project configuration
-      - name: Verify Project Configuration
+      # 6. Check project
+      - name: Verify Build Environment
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Java version:"
+          echo "Java:"
           java -version
 
-          echo "Gradle version:"
+          echo "Gradle:"
           gradle --version
 
-          echo "Root Gradle configuration:"
-          cat "$PROJECT_DIR/build.gradle.kts"
+          echo "Project:"
+          ls -la "$PROJECT_DIR"
 
-          echo "App Gradle configuration:"
-          cat "$PROJECT_DIR/app/build.gradle.kts"
+          echo "App:"
+          ls -la "$PROJECT_DIR/app"
 
           test -f "$PROJECT_DIR/settings.gradle.kts" ||
           test -f "$PROJECT_DIR/settings.gradle"
 
-          test -d "$PROJECT_DIR/app/src/main"
+          test -f "$PROJECT_DIR/app/build.gradle.kts" ||
+          test -f "$PROJECT_DIR/app/build.gradle"
 
-      # 7. Build Android application
+      # 7. Build APK
       - name: Compile Emo Android APK
         shell: bash
         run: |
@@ -178,7 +176,7 @@ jobs:
             clean :app:assembleDebug
 
       # 8. Collect APK
-      - name: Collect and Verify APK
+      - name: Collect APK
         shell: bash
         run: |
           set -euo pipefail
@@ -187,36 +185,28 @@ jobs:
 
           mkdir -p "$OUTPUT"
 
-          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk"
 
           if [ ! -d "$APK_DIR" ]; then
-            echo "::error::Debug APK output directory not found."
+            echo "::error::APK output directory missing."
             exit 1
           fi
 
           find "$APK_DIR" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.apk" \
+            -type f -name "*.apk" \
             -exec cp {} "$OUTPUT/" \;
 
-          if ! find "$OUTPUT" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.apk" \
+          if ! find "$OUTPUT" -name "*.apk" \
             -print -quit | grep -q .; then
-
-            echo "::error::APK generation failed."
+            echo "::error::No APK generated."
             exit 1
           fi
 
-          echo "Generated APK:"
+          echo "APK files:"
           ls -lh "$OUTPUT"
 
-          echo "APK_OUTPUT=$OUTPUT" >> "$GITHUB_ENV"
-
       # 9. Upload APK
-      - name: Upload Emo APK Artifact
+      - name: Upload Final APK
         uses: actions/upload-artifact@v4
         with:
           name: Emo-Live-v3.0.0-Final-APK
@@ -227,12 +217,8 @@ jobs:
       # 10. Build summary
       - name: Build Summary
         if: success()
-        shell: bash
         run: |
-          echo "## Emo Live v3.0.0" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "APK compilation completed successfully." >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Java: 17" >> "$GITHUB_STEP_SUMMARY"
-          echo "Gradle: 8.9" >> "$GITHUB_STEP_SUMMARY"
-          echo "Android SDK: 35" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Emo Live v3.0.0 Build Successful" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "APK Artifact uploaded successfully." \
+            >> "$GITHUB_STEP_SUMMARY"
