@@ -1,5 +1,5 @@
 
-name: EMO Master Android Build
+name: EMO Android APK Build
 
 on:
   workflow_dispatch:
@@ -8,14 +8,19 @@ on:
       - main
     paths:
       - '*.zip'
-      - '.github/workflows/android.yml'
+      - '**/*.zip'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: emo-android-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build EMO Android APK
+    name: Extract and Build EMO
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -28,123 +33,121 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t ZIPS < <(
+          mapfile -t ZIP_FILES < <(
             find "$GITHUB_WORKSPACE" \
-              -maxdepth 1 -type f -iname '*.zip'
+              -maxdepth 1 -type f \
+              -iname '*.zip' -print
           )
 
-          if [ "${#ZIPS[@]}" -ne 1 ]; then
-            echo "ERROR: Exactly one root ZIP is required."
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "::error::Repository root must contain exactly one ZIP file."
+            echo "Found: ${#ZIP_FILES[@]}"
             exit 1
           fi
 
           mkdir -p "$RUNNER_TEMP/emo-source"
 
-          unzip -q "${ZIPS[0]}" \
+          unzip -q "${ZIP_FILES[0]}" \
             -d "$RUNNER_TEMP/emo-source"
 
-          ROOT=$(find "$RUNNER_TEMP/emo-source" \
-            -type f \( \
-              -name settings.gradle.kts -o \
-              -name settings.gradle \
-            \) -print -quit)
+          echo "Extracted: ${ZIP_FILES[0]}"
 
-          if [ -z "$ROOT" ]; then
-            echo "ERROR: Gradle settings file not found."
-            find "$RUNNER_TEMP/emo-source" -maxdepth 4 -type f
+          mapfile -t GRADLE_FILES < <(
+            find "$RUNNER_TEMP/emo-source" \
+              -type f \
+              -path '*/app/build.gradle.kts'
+          )
+
+          if [ "${#GRADLE_FILES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one app/build.gradle.kts"
             exit 1
           fi
 
-          echo "EMO_SOURCE=$(dirname "$ROOT")" >> "$GITHUB_ENV"
+          APP_DIR="$(dirname "$(dirname "${GRADLE_FILES[0]}")")"
+          PROJECT_DIR="$(dirname "$APP_DIR")"
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
+          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ] &&
+             [ ! -f "$PROJECT_DIR/settings.gradle" ]; then
+            echo "::error::Gradle settings file not found."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set Up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK Manually
-        shell: bash
+      - name: Set Up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Packages
         run: |
-          set -euo pipefail
-
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-
-          if [ ! -d "$SDK" ]; then
-            echo "ERROR: Android SDK directory not found."
-            exit 1
-          fi
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-
-          SDKMANAGER=$(find "$SDK/cmdline-tools" \
-            -type f -name sdkmanager -print -quit)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found."
-            exit 1
-          fi
-
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-
-          yes | "$SDKMANAGER" --licenses || true
-
-          "$SDKMANAGER" --install \
+          sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Setup Gradle
+      - name: Set Up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.13'
 
-      - name: Verify Project
-        working-directory: ${{ env.EMO_SOURCE }}
+      - name: Validate Project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          echo "EMO Project:"
-          pwd
-          ls -la
+          set -e
+          test -f gradle.properties || true
+          test -f app/build.gradle.kts
+          echo "EMO project validation passed."
 
-          echo "Available Gradle files:"
-          find . -maxdepth 3 -type f \
-            \( -name '*.gradle' -o -name '*.gradle.kts' \)
+      - name: Compile Kotlin
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle --no-daemon \
+            :app:compileDebugKotlin
 
       - name: Build Debug APK
-        working-directory: ${{ env.EMO_SOURCE }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          gradle --no-daemon clean assembleDebug
+          gradle --no-daemon \
+            :app:assembleDebug
 
       - name: Build Release APK
-        working-directory: ${{ env.EMO_SOURCE }}
-        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          gradle --no-daemon assembleRelease
+          gradle --no-daemon \
+            :app:assembleRelease
 
       - name: Collect APK Files
         if: always()
         shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          mkdir -p EMO-APK
+          mkdir -p "$GITHUB_WORKSPACE/EMO-APK"
 
-          if [ -n "${EMO_SOURCE:-}" ] && \
-             [ -d "$EMO_SOURCE" ]; then
-
-            find "$EMO_SOURCE" \
-              -type f -name '*.apk' \
-              -exec cp -f {} EMO-APK/ \;
-          fi
-
-          echo "Generated APK files:"
-          ls -lh EMO-APK || true
+          find app/build/outputs/apk \
+            -type f -name '*.apk' \
+            -exec cp {} "$GITHUB_WORKSPACE/EMO-APK/" \; \
+            2>/dev/null || true
 
       - name: Upload APK Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: EMO-Master-APK
-          path: EMO-APK/
+          name: EMO-v3.3.0-Android-APK
+          path: EMO-APK/*.apk
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Build Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: EMO-Build-Reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/
+          if-no-files-found: ignore
           retention-days: 14
