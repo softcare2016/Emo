@@ -1,153 +1,166 @@
 
-name: EMO Android APK Build
+name: EMO Android Build
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-    paths:
-      - '*.zip'
-      - '**/*.zip'
-      - '.github/workflows/build.yml'
+    branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: emo-android-build-${{ github.ref }}
+  group: emo-android-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Extract and Build EMO
+    name: Extract and build EMO APKs
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and Extract ZIP
+      - name: Find and extract the single project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          mapfile -t ZIP_FILES < <(
+          mapfile -t zips < <(
             find "$GITHUB_WORKSPACE" \
-              -maxdepth 1 -type f \
-              -iname '*.zip' -print
+              -maxdepth 1 -type f -iname '*.zip' \
+              -printf '%p\n' | sort
           )
 
-          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-            echo "::error::Repository root must contain exactly one ZIP file."
-            echo "Found: ${#ZIP_FILES[@]}"
+          if [[ ${#zips[@]} -ne 1 ]]; then
+            echo "::error::Repository root must contain exactly one project ZIP; found ${#zips[@]}."
+            printf '%s\n' "${zips[@]}"
             exit 1
           fi
 
-          mkdir -p "$RUNNER_TEMP/emo-source"
+          SOURCE_DIR="$RUNNER_TEMP/emo-project-source"
+          rm -rf "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR"
 
-          unzip -q "${ZIP_FILES[0]}" \
-            -d "$RUNNER_TEMP/emo-source"
+          unzip -q "${zips[0]}" -d "$SOURCE_DIR"
 
-          echo "Extracted: ${ZIP_FILES[0]}"
-
-          mapfile -t GRADLE_FILES < <(
-            find "$RUNNER_TEMP/emo-source" \
-              -type f \
-              -path '*/app/build.gradle.kts'
+          mapfile -t settings_files < <(
+            find "$SOURCE_DIR" -type f \
+              \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
+              -print | sort
           )
 
-          if [ "${#GRADLE_FILES[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one app/build.gradle.kts"
+          if [[ ${#settings_files[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one Gradle settings file in the ZIP; found ${#settings_files[@]}."
+            printf '%s\n' "${settings_files[@]}"
             exit 1
           fi
 
-          APP_DIR="$(dirname "$(dirname "${GRADLE_FILES[0]}")")"
-          PROJECT_DIR="$(dirname "$APP_DIR")"
+          PROJECT_DIR="$(dirname "${settings_files[0]}")"
 
-          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ] &&
-             [ ! -f "$PROJECT_DIR/settings.gradle" ]; then
-            echo "::error::Gradle settings file not found."
+          if [[ ! -f "$PROJECT_DIR/app/build.gradle.kts" && \
+                ! -f "$PROJECT_DIR/app/build.gradle" ]]; then
+            echo "::error::Gradle app build file is missing."
+            find "$SOURCE_DIR" -maxdepth 5 -type f -print
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          if [[ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]]; then
+            echo "::error::AndroidManifest.xml is missing."
+            exit 1
+          fi
 
-      - name: Set Up Java 17
+          echo "Detected Android project directory: $PROJECT_DIR"
+
+          cp -a "$PROJECT_DIR"/. "$GITHUB_WORKSPACE"/
+
+          echo "Project extraction completed."
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set Up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Packages
+      - name: Locate Android SDK and sdkmanager
+        shell: bash
         run: |
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+          set -euo pipefail
 
-      - name: Set Up Gradle
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+            echo "::error::Android SDK was not found."
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(
+              find "$SDK_ROOT/cmdline-tools" \
+                -type f -name sdkmanager -perm -u+x \
+                2>/dev/null | sort | tail -n 1 || true
+            )"
+          fi
+
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager was not found."
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          "$SDKMANAGER" --version
+
+      - name: Accept licenses and install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" \
+            'platform-tools' \
+            'platforms;android-35' \
+            'build-tools;35.0.0'
+
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.13'
+          gradle-version: '8.9'
 
-      - name: Validate Project
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Verify project and compile Kotlin
+        shell: bash
         run: |
-          set -e
-          test -f gradle.properties || true
-          test -f app/build.gradle.kts
-          echo "EMO project validation passed."
+          set -euo pipefail
 
-      - name: Compile Kotlin
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          gradle --no-daemon \
-            :app:compileDebugKotlin
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
 
-      - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          gradle --no-daemon \
-            :app:assembleDebug
+          gradle --no-daemon --stacktrace :app:compileDebugKotlin
 
-      - name: Build Release APK
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Build debug and release APKs
+        shell: bash
         run: |
-          gradle --no-daemon \
+          gradle --no-daemon --stacktrace \
+            clean \
+            :app:assembleDebug \
             :app:assembleRelease
 
-      - name: Collect APK Files
-        if: always()
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/EMO-APK"
-
-          find app/build/outputs/apk \
-            -type f -name '*.apk' \
-            -exec cp {} "$GITHUB_WORKSPACE/EMO-APK/" \; \
-            2>/dev/null || true
-
-      - name: Upload APK Artifacts
+      - name: Upload APKs and build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: EMO-v3.3.0-Android-APK
-          path: EMO-APK/*.apk
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload Build Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: EMO-Build-Reports
+          name: EMO-3.3.0-APK-and-build-diagnostics
           path: |
-            ${{ env.PROJECT_DIR }}/app/build/reports/
-          if-no-files-found: ignore
-          retention-days: 14
+            app/build/outputs/apk/**/*.apk
+            app/build/reports/**
+          if-no-files-found: warn
