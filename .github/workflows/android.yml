@@ -1,128 +1,41 @@
-name: EMO Android Build
+name: Build APK from ZIP
 
 on:
-  workflow_dispatch:
   push:
     paths:
-      - '**.zip'
-      - '.github/workflows/android.yml'
-
-permissions:
-  contents: read
+      - "EmoApp.zip"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up Java 17
+      - name: Unzip project
+        run: unzip -q EmoApp.zip -d unzipped
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
-
-      # Do not use android-actions/setup-android here.
-      # The previous workflow passed the obsolete SDK package "tools".
-      - name: Configure Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager was not found on the runner."
-            exit 1
-          fi
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          "$SDKMANAGER" --version
-
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Find and extract EMO source ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -t zips < <(
-            find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' \
-              ! -iname '*logs*' \
-              ! -iname '*build-kit*' \
-              | sort
-          )
-          if [ "${#zips[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one source ZIP at repository root; found ${#zips[@]}."
-            printf '%s\n' "${zips[@]}"
-            exit 1
-          fi
-
-          mkdir -p "$RUNNER_TEMP/emo-source"
-          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/emo-source"
-
-          mapfile -t settings < <(
-            find "$RUNNER_TEMP/emo-source" -type f -name 'settings.gradle.kts' \
-              -not -path '*/.gradle/*'
-          )
-          if [ "${#settings[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one settings.gradle.kts; found ${#settings[@]}."
-            printf '%s\n' "${settings[@]}"
-            exit 1
-          fi
-
-          PROJECT_DIR="$(dirname "${settings[0]}")"
-          test -f "$PROJECT_DIR/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Validated project at: $PROJECT_DIR"
+          java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: "8.7"
 
       - name: Build debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          # Build the installable app independently from unit-test dependencies.
-          # The previous run was blocked by Maven Central HTTP 429 while resolving JUnit.
-          gradle --no-daemon --stacktrace --refresh-dependencies assembleDebug
+        working-directory: unzipped/EmoApp
+        run: gradle assembleDebug --stacktrace
 
-      - name: Verify APK output
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          mapfile -t apks < <(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk')
-          if [ "${#apks[@]}" -eq 0 ]; then
-            echo "::error::No debug APK was produced."
-            exit 1
-          fi
-          cp "${apks[@]}" "$GITHUB_WORKSPACE/output/"
-
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
         with:
-          name: EMO-Living-AI-Companion-v3.5.0-debug
-          path: output/*.apk
+          name: emo-apk
+          path: unzipped/EmoApp/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
